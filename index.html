@@ -621,7 +621,8 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
       '<h2 class="qname serif">' + esc(c.name) + '</h2><p class="qtext">' + esc(c.text) + '</p>' +
       '<div class="scale">' + buttons + '</div><div class="ends"><span>' + esc(ends[0]) + '</span><span>' + esc(ends[1]) + '</span></div>' +
       '<div class="meaning" id="meaning"></div>' +
-      '<label class="reason-label" for="reason">Why this number?' + (c.reasonRequired ? '' : ' (optional)') + '</label>' +
+      // the label is the same for everyone; only designers are blocked without a reason
+      '<label class="reason-label" for="reason">Why this number?</label>' +
       '<textarea class="comment reason" id="reason" placeholder="A sentence is enough, e.g. what in the conversation made you choose it">' + esc(r.reasons[c.id]) + '</textarea>' +
       '<div class="hint" id="reasonhint"></div>' + examples +
       '<div class="qnav"><button class="link" id="back">← Back</button><button class="pill" id="next">Next</button></div></div>';
