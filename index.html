@@ -196,17 +196,38 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
 (function () {
   const STORE = 'miso-rating:' + DATA.study;
   const app = document.getElementById('app');
-  const N = DATA.criteria.length;
+  const params = new URLSearchParams(location.search);
 
-  // the session comes from the link, e.g. ?s=DH411, so lecture, pilot and designer answers can be told apart
-  const SESSION = (new URLSearchParams(location.search).get('s') || '').replace(/[^\w-]/g, '').slice(0, 30);
+  // the session comes from the link, e.g. ?s=DH411, so lecture and pilot answers can be told apart
+  const SESSION = (params.get('s') || '').replace(/[^\w-]/g, '').slice(0, 30);
+  // designers open the page with ?role=designer: one extra question per conversation, rows go to their own tab
+  const LINK_ROLE = params.get('role') === 'designer' ? 'designer' : 'user';
+  const DESIGN_QUESTION = {
+    id: 'design_match',
+    name: 'Design expectations',
+    text: 'How much does this conversation match the design expectations for Miso?',
+    anchors: ['Not at all', 'A little', 'Partly', 'Mostly', 'Completely'],
+    ends: ['Not at all', 'Completely'],
+    reasonRequired: true,
+  };
+  // the questions asked for every item: the rubric criteria, plus the design question for designers.
+  // Users may skip the reason for a criterion; designers must give one for every question.
+  let QUESTIONS = DATA.criteria;
+  let N = QUESTIONS.length;
+  const useRole = (role) => {
+    QUESTIONS = role === 'designer'
+      ? DATA.criteria.map((c) => Object.assign({}, c, { reasonRequired: true })).concat(DESIGN_QUESTION)
+      : DATA.criteria;
+    N = QUESTIONS.length;
+  };
 
   // ---------- state, kept in the browser so a rater can stop and continue ----------
   // rater is an anonymous code (no names); order is this rater's own shuffled item order
-  const fresh = () => ({ rater: '', current: 0, ratings: {}, progress: {}, finished: false, background: {}, order: [], sent: {}, started: {} });
+  const fresh = () => ({ rater: '', role: '', current: 0, ratings: {}, progress: {}, finished: false, atFinal: false, background: {}, final: {}, order: [], sent: {}, started: {} });
   let state = fresh();
   try { state = Object.assign(state, JSON.parse(localStorage.getItem(STORE)) || {}); } catch (e) { /* storage blocked */ }
   const save = () => { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) { /* not saved */ } };
+  useRole(state.rater ? state.role || 'user' : LINK_ROLE);
 
   const randomInt = (n) => { const b = new Uint32Array(1); crypto.getRandomValues(b); return b[0] % n; };
   const newCode = () => 'P-' + Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[randomInt(32)]).join('');
@@ -221,18 +242,29 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     DATA.items.sort((a, b) => state.order.indexOf(a.blindId) - state.order.indexOf(b.blindId));
   }
 
-  // every score needs a short reason, like the LLM judges give
+  // every score is required; its reason is optional, except for questions marked reasonRequired.
+  // The overall "why" after each item and the final comparison are required.
   const MIN_REASON = 10; // characters
+  const longEnough = (text) => String(text || '').trim().length >= MIN_REASON;
   const ratingOf = (id) => {
     const r = (state.ratings[id] = state.ratings[id] || { scores: {}, comment: '' });
     r.reasons = r.reasons || {};
     return r;
   };
   const progressOf = (id) => (state.progress[id] = state.progress[id] || { read: false, q: 0 });
-  const hasReason = (r, cid) => String(r.reasons[cid] || '').trim().length >= MIN_REASON;
-  const isAnswered = (id, cid) => !!ratingOf(id).scores[cid] && hasReason(ratingOf(id), cid);
-  const isComplete = (id) => DATA.criteria.every((c) => isAnswered(id, c.id));
-  const answered = () => DATA.items.reduce((n, it) => n + DATA.criteria.filter((c) => isAnswered(it.blindId, c.id)).length, 0);
+  const hasReason = (r, cid) => longEnough(r.reasons[cid]);
+  const isAnswered = (id, c) => !!ratingOf(id).scores[c.id] && (!c.reasonRequired || hasReason(ratingOf(id), c.id));
+  const hasOverall = (id) => longEnough(ratingOf(id).comment);
+  const isComplete = (id) => QUESTIONS.every((c) => isAnswered(id, c)) && hasOverall(id);
+  const answered = () => DATA.items.reduce((n, it) => n + QUESTIONS.filter((c) => isAnswered(it.blindId, c)).length, 0);
+
+  // the comparison at the end: best, worst (different ones), favourite and why
+  const FINAL = 'END';
+  const finalOf = () => (state.final = state.final || {});
+  const isFinalDone = () => {
+    const f = finalOf();
+    return !!f.best && !!f.worst && f.best !== f.worst && !!f.favourite && longEnough(f.why);
+  };
 
   // ---------- small helpers ----------
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
@@ -278,9 +310,11 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
   // ---------- welcome: what the study is, consent, anonymous code ----------
   function welcome() {
     playToken++;
-    // reading at 220 words per minute, plus about 45 seconds per question (score and reason)
+    useRole(LINK_ROLE);
+    // reading at 220 words per minute, about 30 seconds per question, a minute for each overall "why"
+    // and two minutes for the comparison at the end
     const words = DATA.items.reduce((n, it) => n + messagesOf(it).reduce((k, m) => k + String(m.text || '').split(/\s+/).length, 0), 0);
-    const minutes = Math.max(5, Math.round(words / 220 + (DATA.items.length * N * 3) / 4));
+    const minutes = Math.max(5, Math.round(words / 220 + DATA.items.length * (N / 2 + 1) + 2));
     const what = DATA.level === 'day' ? 'conversations' : 'replies';
     const kept = DATA.submitUrl ? 'sent to the research team under a random code' : 'saved in a file you send back, under a random code';
     app.innerHTML =
@@ -290,7 +324,7 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
       '<p class="hero-sub rise d2">You will read ' + DATA.items.length + ' short ' + what + ' between a fictional user and Miso, a diet coach, ' +
       'then answer a few questions about each one. Read as if you were the user.</p>' +
       '<div class="consent rise d3"><p>This is part of an EPFL student project on the quality of chatbot replies. ' +
-      'We do not ask for your name or email. You will be asked your age range and a few short questions about yourself. ' +
+      'We do not ask for your name or email. You will be asked your age range, your field and a few short questions about yourself. ' +
       'Your ratings, comments and these answers are ' + kept + '. ' +
       'Taking part is voluntary and you can stop at any time.' +
       (DATA.contact ? ' Questions or want your answers removed? Contact ' + esc(DATA.contact) + ' with your code.' : '') + '</p>' +
@@ -304,7 +338,7 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     agree.onchange = () => { button.disabled = !agree.checked; };
     button.onclick = () => {
       if (!agree.checked) return;
-      state = Object.assign(fresh(), { rater: newCode(), order: newOrder() });
+      state = Object.assign(fresh(), { rater: newCode(), role: LINK_ROLE, order: newOrder() });
       save();
       applyOrder();
       about();
@@ -315,7 +349,9 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
   // age in ranges, not exact years, so a row cannot point to one person
   const ABOUT = [
     { id: 'age', text: 'How old are you?', options: ['18–24', '25–34', '35–44', '45–54', '55+'] },
+    { id: 'field', text: 'What is your field of study or work?', options: ['Engineering', 'Science', 'Design', 'Humanities & social sciences', 'Business', 'Health', 'Other'] },
     { id: 'chatbots', text: 'How often do you use AI tools such as ChatGPT, Claude or Gemini?', options: ['Never', 'Monthly', 'Weekly', 'Daily'] },
+    { id: 'knowledge', text: 'How much do you know about eating sustainably?', options: ['1', '2', '3', '4', '5'], ends: ['Nothing', 'A lot'] },
     { id: 'interest', text: 'How interested are you in eating more sustainably?', options: ['1', '2', '3', '4', '5'], ends: ['Not at all', 'Very'] },
     { id: 'english', text: 'Is English your first language?', options: ['Yes', 'No'] },
   ];
@@ -357,40 +393,55 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
   }
 
   // ---------- sending a finished item to the Google Sheet ----------
+  // role decides the Sheet tab: "ratings" for users, "designers" for designers
+  const baseRow = (item) => ({ received: '', study: DATA.study, session: SESSION, role: state.role || 'user', rater: state.rater, item });
+  const withBackground = (row) => { ABOUT.forEach((q) => { row[q.id] = state.background[q.id] || ''; }); return row; };
+
   function rowOf(it) {
     const r = ratingOf(it.blindId);
-    const row = { received: '', study: DATA.study, session: SESSION, rater: state.rater, item: it.blindId, position: state.order.indexOf(it.blindId) + 1 };
-    DATA.criteria.forEach((c) => { row[c.id] = r.scores[c.id] == null ? '' : r.scores[c.id]; });
-    DATA.criteria.forEach((c) => { row[c.id + '_reason'] = String(r.reasons[c.id] || '').trim(); });
-    row.comment = r.comment;
+    const row = Object.assign(baseRow(it.blindId), { position: state.order.indexOf(it.blindId) + 1 });
+    QUESTIONS.forEach((c) => { row[c.id] = r.scores[c.id] == null ? '' : r.scores[c.id]; });
+    QUESTIONS.forEach((c) => { row[c.id + '_reason'] = String(r.reasons[c.id] || '').trim(); });
+    row.overall_why = String(r.comment || '').trim();
     row.seconds = state.started[it.blindId] ? Math.round((Date.now() - state.started[it.blindId]) / 1000) : '';
-    ABOUT.forEach((q) => { row[q.id] = state.background[q.id] || ''; });
-    return row;
+    return withBackground(row);
   }
+
+  // one row with item END: the blind ids of the best, worst and favourite items, and why
+  function finalRow() {
+    const f = finalOf();
+    return withBackground(Object.assign(baseRow(FINAL), {
+      best: f.best || '', worst: f.worst || '', favourite: f.favourite || '', favourite_why: String(f.why || '').trim(),
+    }));
+  }
+
+  const itemIds = () => DATA.items.map((it) => it.blindId).concat(FINAL);
+  const readyToSend = (id) => (id === FINAL ? isFinalDone() : isComplete(id));
+  const rowFor = (id) => (id === FINAL ? finalRow() : rowOf(DATA.items.find((it) => it.blindId === id)));
 
   // The Apps Script answers without CORS headers, so the reply cannot be read: a request that
   // reaches the server counts as sent. text/plain avoids a CORS preflight.
   // an item is sent once at a time; a send still on its way is not "unsent"
   const sending = new Set();
-  async function send(it) {
-    if (!DATA.submitUrl || !isComplete(it.blindId) || sending.has(it.blindId)) return;
-    sending.add(it.blindId);
+  async function send(id) {
+    if (!DATA.submitUrl || !readyToSend(id) || sending.has(id)) return;
+    sending.add(id);
     try {
-      await fetch(DATA.submitUrl, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(rowOf(it)) });
-      state.sent[it.blindId] = true;
+      await fetch(DATA.submitUrl, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(rowFor(id)) });
+      state.sent[id] = true;
     } catch (e) {
-      state.sent[it.blindId] = false;
+      state.sent[id] = false;
     }
-    sending.delete(it.blindId);
+    sending.delete(id);
     save();
     if (state.finished && document.getElementById('restart')) done(); // refresh the thank-you screen
   }
-  const unsent = () => DATA.items.filter((it) => isComplete(it.blindId) && !state.sent[it.blindId] && !sending.has(it.blindId));
+  const unsent = () => itemIds().filter((id) => readyToSend(id) && !state.sent[id] && !sending.has(id));
 
   // ---------- top bar ----------
-  function topbar() {
+  function topbar(onFinal = false) {
     const dots = DATA.items.map((it, i) => {
-      const cls = i === state.current ? 'current' : isComplete(it.blindId) ? 'complete' : '';
+      const cls = i === state.current && !onFinal ? 'current' : isComplete(it.blindId) ? 'complete' : '';
       return '<button class="dot ' + cls + '" data-go="' + i + '" title="' + (DATA.level === 'day' ? 'Conversation ' : 'Reply ') + (i + 1) + '">' + (i + 1) + '</button>';
     }).join('');
     const pct = Math.round((100 * answered()) / (DATA.items.length * N));
@@ -409,6 +460,7 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
   function showItem(i) {
     state.current = Math.max(0, Math.min(DATA.items.length - 1, i));
     state.finished = false;
+    state.atFinal = false;
     save();
     const item = DATA.items[state.current];
     // play the conversation unless this item is already fully rated (then open it for review)
@@ -426,6 +478,19 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     return steps;
   }
 
+  // Back from the start of an item: to the previous item where the rater left it, or to the
+  // questions about the rater before the first item
+  function goToPrevious() {
+    document.onkeydown = null;
+    playToken++;
+    if (state.current === 0) { about(); return; }
+    state.current -= 1;
+    save();
+    const prev = DATA.items[state.current];
+    if (progressOf(prev.blindId).read) rate(prev, 'back'); else read(prev);
+    window.scrollTo(0, 0);
+  }
+
   // The rater moves through the conversation one exchange at a time (button, Space, Enter or →)
   function read(item) {
     const token = ++playToken;
@@ -434,9 +499,10 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     app.innerHTML = topbar() +
       '<div class="stage"><div class="chat"><div class="rise"><p class="kicker">' + label + ' ' + (state.current + 1) + ' of ' + DATA.items.length + '</p>' +
       '<h2 class="stage-title serif">Read it as the user</h2></div><div id="feed" class="chat"></div></div>' +
-      '<div class="read-actions"><button class="pill" id="continue">Continue ▸</button>' +
+      '<div class="read-actions"><button class="link" id="prev">← Back</button><button class="pill" id="continue">Continue ▸</button>' +
       '<button class="link" id="skip">Show all</button></div></div>';
     wireTopbar();
+    document.getElementById('prev').onclick = goToPrevious;
     const feed = document.getElementById('feed');
     const steps = exchangesOf(messagesOf(item));
     const button = document.getElementById('continue');
@@ -482,7 +548,9 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
       save();
       document.onkeydown = null;
       const actions = document.querySelector('.read-actions');
-      actions.innerHTML = '<button class="pill rise" id="torate">Rate this ' + (DATA.level === 'day' ? 'conversation' : 'reply') + ' →</button>';
+      actions.innerHTML = '<button class="link" id="prev">← Back</button>' +
+        '<button class="pill rise" id="torate">Rate this ' + (DATA.level === 'day' ? 'conversation' : 'reply') + ' →</button>';
+      document.getElementById('prev').onclick = goToPrevious;
       document.getElementById('torate').onclick = () => rate(item);
       actions.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
@@ -539,7 +607,8 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
 
   function questionCard(item, direction) {
     const p = progressOf(item.blindId);
-    const c = DATA.criteria[p.q];
+    const c = QUESTIONS[p.q];
+    const ends = c.ends || ['Poor', 'Excellent'];
     const r = ratingOf(item.blindId);
     const card = document.getElementById('card');
     const buttons = [1, 2, 3, 4, 5].slice(0, DATA.scale).map((n) => '<button class="score" data-n="' + n + '">' + n + '</button>').join('');
@@ -550,9 +619,9 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
       '<div class="qcard ' + (direction === 'back' ? 'back' : 'enter') + '">' +
       '<div class="qcount"><span>Question ' + (p.q + 1) + ' of ' + N + '</span></div>' +
       '<h2 class="qname serif">' + esc(c.name) + '</h2><p class="qtext">' + esc(c.text) + '</p>' +
-      '<div class="scale">' + buttons + '</div><div class="ends"><span>Poor</span><span>Excellent</span></div>' +
+      '<div class="scale">' + buttons + '</div><div class="ends"><span>' + esc(ends[0]) + '</span><span>' + esc(ends[1]) + '</span></div>' +
       '<div class="meaning" id="meaning"></div>' +
-      '<label class="reason-label" for="reason">Why this number?</label>' +
+      '<label class="reason-label" for="reason">Why this number?' + (c.reasonRequired ? '' : ' (optional)') + '</label>' +
       '<textarea class="comment reason" id="reason" placeholder="A sentence is enough, e.g. what in the conversation made you choose it">' + esc(r.reasons[c.id]) + '</textarea>' +
       '<div class="hint" id="reasonhint"></div>' + examples +
       '<div class="qnav"><button class="link" id="back">← Back</button><button class="pill" id="next">Next</button></div></div>';
@@ -564,7 +633,7 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
       card.querySelectorAll('.score').forEach((b) => b.classList.toggle('chosen', Number(b.dataset.n) === chosen));
       meaning.innerHTML = meaningHtml(c, chosen);
       meaning.classList.toggle('empty', !chosen);
-      const enough = hasReason(r, c.id);
+      const enough = !c.reasonRequired || hasReason(r, c.id);
       reasonHint.textContent = chosen && !enough ? 'Please add a short reason to continue.' : '';
       next.disabled = !chosen || !enough;
     };
@@ -590,7 +659,7 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
       b.onmouseenter = () => { meaning.innerHTML = meaningHtml(c, n); meaning.classList.remove('empty'); };
       b.onmouseleave = paint;
     });
-    const goNext = () => { if (!isAnswered(item.blindId, c.id)) return; p.q += 1; save(); p.q >= N ? commentCard(item) : questionCard(item); };
+    const goNext = () => { if (!isAnswered(item.blindId, c)) return; p.q += 1; save(); p.q >= N ? commentCard(item) : questionCard(item); };
     const goBack = () => {
       if (p.q === 0) { p.read = true; save(); read(item); return; }
       p.q -= 1; save(); questionCard(item, 'back');
@@ -606,28 +675,88 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     paint();
   }
 
-  // ---------- comment card, then the next item ----------
+  // ---------- overall why (required), then the next item ----------
   function commentCard(item, direction) {
     document.onkeydown = null;
     const r = ratingOf(item.blindId);
     const p = progressOf(item.blindId);
     const last = state.current === DATA.items.length - 1;
+    const one = DATA.level === 'day' ? 'conversation' : 'reply';
     document.getElementById('card').innerHTML =
       '<div class="qcard ' + (direction === 'back' ? 'back' : 'enter') + '">' +
-      '<div class="qcount"><span>Almost done</span></div>' +
-      '<h2 class="qname serif">Anything else?</h2><p class="qtext">Optional: what stood out, good or bad?</p>' +
-      '<textarea class="comment" id="comment" placeholder="Write a comment…">' + esc(r.comment) + '</textarea>' +
+      '<div class="qcount"><span>Last question for this ' + one + '</span></div>' +
+      '<h2 class="qname serif">Overall, why?</h2><p class="qtext">In a few words: what made this ' + one + ' good or bad for you as the user?</p>' +
+      '<textarea class="comment" id="comment" placeholder="A sentence or two is enough">' + esc(r.comment) + '</textarea>' +
+      '<div class="hint" id="commenthint"></div>' +
       '<div class="qnav"><button class="link" id="back">← Back</button>' +
-      '<button class="pill" id="next">' + (last ? 'Finish' : 'Next ' + (DATA.level === 'day' ? 'conversation' : 'reply') + ' →') + '</button></div></div>';
-    document.getElementById('comment').oninput = (e) => { r.comment = e.target.value; state.sent[item.blindId] = false; save(); };
+      '<button class="pill" id="next">' + (last ? 'Last questions →' : 'Next ' + one + ' →') + '</button></div></div>';
+    const next = document.getElementById('next');
+    const hint = document.getElementById('commenthint');
+    const paint = () => {
+      next.disabled = !hasOverall(item.blindId);
+      hint.textContent = next.disabled ? 'Please write a short answer to continue.' : '';
+    };
+    document.getElementById('comment').oninput = (e) => { r.comment = e.target.value; state.sent[item.blindId] = false; save(); paint(); };
     document.getElementById('back').onclick = () => { p.q = N - 1; save(); questionCard(item, 'back'); };
-    document.getElementById('next').onclick = () => {
-      if (!state.sent[item.blindId]) send(item); // runs in the background while the next item opens
+    next.onclick = () => {
+      if (!hasOverall(item.blindId)) return;
+      if (!state.sent[item.blindId]) send(item.blindId); // runs in the background while the next item opens
       const open = DATA.items.findIndex((it, i) => i > state.current && !isComplete(it.blindId));
       if (open !== -1) showItem(open);
       else if (!last) showItem(state.current + 1);
-      else done();
+      else final();
     };
+    paint();
+  }
+
+  // ---------- comparison of all items, at the end (every answer required) ----------
+  function final() {
+    playToken++;
+    document.onkeydown = null;
+    state.atFinal = true;
+    state.finished = false;
+    save();
+    const f = finalOf();
+    const one = DATA.level === 'day' ? 'conversation' : 'reply';
+    const Label = one[0].toUpperCase() + one.slice(1);
+    const chips = (key) => '<div class="chips">' + DATA.items.map((it, i) =>
+      '<button class="chip' + (f[key] === it.blindId ? ' on' : '') + '" data-k="' + key + '" data-id="' + esc(it.blindId) + '">' + Label + ' ' + (i + 1) + '</button>').join('') + '</div>';
+    app.innerHTML = topbar(true) +
+      '<div class="stage"><div class="qcard enter">' +
+      '<div class="qcount"><span>Last questions</span></div>' +
+      '<h2 class="qname serif">Comparing the ' + DATA.items.length + ' ' + one + 's</h2>' +
+      '<p class="qtext">To look at one again, use the numbers at the top.</p>' +
+      '<div class="about"><p><b>1.</b> Which ' + one + ' was the best?</p>' + chips('best') +
+      '<p>Which ' + one + ' was the worst?</p>' + chips('worst') + '</div>' +
+      '<div class="about"><p><b>2.</b> Which ' + one + ' was your favourite?</p>' + chips('favourite') +
+      '<label class="reason-label" for="favwhy">Why is it your favourite?</label>' +
+      '<textarea class="comment reason" id="favwhy" placeholder="A sentence or two is enough">' + esc(f.why) + '</textarea></div>' +
+      '<div class="hint" id="finalhint"></div>' +
+      '<div class="qnav"><button class="link" id="back">← Back</button><button class="pill" id="submit">Send my answers</button></div>' +
+      '</div></div>';
+    wireTopbar();
+    const submit = document.getElementById('submit');
+    const hint = document.getElementById('finalhint');
+    const paint = () => {
+      app.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', f[c.dataset.k] === c.dataset.id));
+      submit.disabled = !isFinalDone();
+      if (f.best && f.best === f.worst) hint.textContent = 'The best and the worst must be different ' + one + 's.';
+      else if (!f.best || !f.worst || !f.favourite) hint.textContent = 'Please answer every question.';
+      else if (!longEnough(f.why)) hint.textContent = 'Please say why it is your favourite.';
+      else hint.textContent = '';
+    };
+    app.querySelectorAll('.chip').forEach((c) => {
+      c.onclick = () => { f[c.dataset.k] = c.dataset.id; state.sent[FINAL] = false; save(); paint(); };
+    });
+    document.getElementById('favwhy').oninput = (e) => { f.why = e.target.value; state.sent[FINAL] = false; save(); paint(); };
+    document.getElementById('back').onclick = () => showItem(DATA.items.length - 1);
+    submit.onclick = () => {
+      if (!isFinalDone()) return;
+      unsent().forEach(send);
+      done();
+    };
+    paint();
+    window.scrollTo(0, 0);
   }
 
   // ---------- done ----------
@@ -638,10 +767,12 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     save();
     const complete = DATA.items.filter((it) => isComplete(it.blindId)).length;
     const missing = DATA.items.length - complete;
+    const finalDone = isFinalDone();
     const online = !!DATA.submitUrl;
     const pending = unsent().length;
     let message;
     if (missing) message = complete + ' of ' + DATA.items.length + ' rated. Incomplete ones are left out of the comparison.';
+    else if (!finalDone) message = 'All ' + DATA.items.length + ' rated. Only the last questions are left.';
     else if (!online) message = 'All ' + DATA.items.length + ' rated. Download your answers and send the file back.';
     else if (sending.size) message = 'Sending your answers…';
     else if (pending) message = pending + ' answer(s) could not be sent yet. Check your connection and try again.';
@@ -651,11 +782,12 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     app.innerHTML =
       '<div class="center"><div class="card-hero">' +
       '<div class="rise"><img class="logo" src="' + LOGO + '" alt=""></div>' +
-      '<h1 class="hero-title serif rise d1">' + (missing ? 'Nearly there' : 'Thank you!') + '</h1>' +
+      '<h1 class="hero-title serif rise d1">' + (missing || !finalDone ? 'Nearly there' : 'Thank you!') + '</h1>' +
       '<p class="hero-sub rise d2">' + message + '</p>' +
       '<p class="kicker rise d2">Your code: ' + esc(state.rater) + '</p>' +
       (main ? '<div class="rise d3">' + main + '</div>' : '') +
-      '<div class="facts rise d4"><button class="link" id="review">' + (missing ? 'Continue rating' : 'Review my answers') + '</button>' +
+      '<div class="facts rise d4"><button class="link" id="review">' +
+      (missing ? 'Continue rating' : !finalDone ? 'Answer the last questions' : 'Review my answers') + '</button>' +
       (online ? '<button class="link" id="download">Download a copy</button>' : '') +
       '<button class="link" id="restart">New participant on this device</button></div>' +
       '</div></div>';
@@ -664,7 +796,9 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     if (retry) retry.onclick = async () => { retry.disabled = true; for (const it of unsent()) await send(it); done(); };
     document.getElementById('review').onclick = () => {
       const open = DATA.items.findIndex((it) => !isComplete(it.blindId));
-      showItem(open === -1 ? 0 : open);
+      if (open !== -1) showItem(open);
+      else if (!finalDone) final();
+      else showItem(0);
     };
     document.getElementById('restart').onclick = () => {
       if (online && unsent().length) return; // keep answers that have not reached the Sheet
@@ -681,9 +815,9 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
   const csvCell = (v) => (/[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v));
 
   function download() {
-    const rows = DATA.items.map(rowOf);
-    const header = Object.keys(rows[0]).filter((k) => k !== 'received');
-    const csv = [header].concat(rows.map((row) => header.map((h) => row[h]))).map((row) => row.map(csvCell).join(',')).join('\n') + '\n';
+    const rows = DATA.items.map(rowOf).concat(isFinalDone() ? [finalRow()] : []);
+    const header = [...new Set(rows.flatMap((row) => Object.keys(row)))].filter((k) => k !== 'received');
+    const csv = [header].concat(rows.map((row) => header.map((h) => (row[h] == null ? '' : row[h])))).map((row) => row.map(csvCell).join(',')).join('\n') + '\n';
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
     a.download = 'ratings_' + state.rater + '.csv';
@@ -697,6 +831,7 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAD4AAABBCAYAAACJtRdQ
     applyOrder();
     if (state.finished) done();
     else if (!state.aboutDone) about();
+    else if (state.atFinal) final();
     else showItem(state.current);
   }
 })();
